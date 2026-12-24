@@ -1,0 +1,2 @@
+pip install PyQt5 pyinstaller
+pyinstaller --noconfirm --onefile --windowed --icon "assets/icon.ico" --name "moxunlocker" --add-data "assets;assets/" mox_unlocker.py
