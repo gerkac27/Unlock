@@ -1,0 +1,1186 @@
+# -*- coding: utf-8 -*-
+"""
+mox unlocker — green rebuild of the R1nderPest-style A12+ activation flow.
+
+Pipeline: ideviceinfo detect -> syslog collect -> tracev3 GUID scan ->
+server payload request -> sqlite validate -> AFC deploy -> plist dance -> reboot.
+All tool paths, endpoints and timeouts live in config.json (hot-reloaded per stage).
+"""
+
+import ctypes
+import json
+import os
+import re
+import shutil
+import ssl
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.request
+from collections import Counter
+from pathlib import Path
+from typing import Optional, Tuple
+
+from PyQt5 import QtCore, QtGui, QtWidgets
+
+VERSION = 1.0
+
+# --------------------------------------------------------------------------
+# paths
+# --------------------------------------------------------------------------
+
+if getattr(sys, "frozen", False):
+    RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+    APP_DIR = Path(sys.executable).parent
+else:
+    RESOURCE_DIR = Path(__file__).resolve().parent
+    APP_DIR = RESOURCE_DIR
+
+ASSETS = RESOURCE_DIR / "assets"
+CONFIG_PATH = APP_DIR / "config.json"
+
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+DEFAULT_CONFIG = {
+    "version": VERSION,
+    "api_url": "// FILL: paste your payload server endpoint here, e.g. http://192.168.1.10:8001/get2.php — contract: GET ?prd=<ProductType>&guid=<GUID>&sn=<SerialNumber>&ver=<iOS> returns JSON success:true with links.step1_fixedfile, links.step2_bldatabase, links.step3_final",
+    "update_check_url": "// FILL: optional endpoint returning JSON {version: <number>}; leave as-is to skip the update check",
+    "tool_dir": "bin",
+    "tools": {
+        "ideviceinfo": "ideviceinfo.exe",
+        "idevicediagnostics": "idevicediagnostics.exe",
+        "pymobiledevice3": "pymobiledevice3.exe",
+    },
+    "timeouts": {
+        "command": 15,
+        "syslog_collect": 180,
+        "reboot_wait": 300,
+        "http": 30,
+        "download": 120,
+        "post_connect_delay": 12,
+        "max_guid_attempts": 3,
+    },
+}
+
+
+def load_config() -> dict:
+    """Read config.json fresh on every call — hot-reload, no restart needed."""
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    try:
+        user = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        try:
+            CONFIG_PATH.write_text(json.dumps(DEFAULT_CONFIG, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+        return cfg
+    except json.JSONDecodeError:
+        return cfg
+    if not isinstance(user, dict):
+        return cfg
+    for key, value in user.items():
+        if isinstance(value, dict) and isinstance(cfg.get(key), dict):
+            cfg[key].update(value)
+        else:
+            cfg[key] = value
+    return cfg
+
+
+def is_fill(value) -> bool:
+    return not value or str(value).lstrip().startswith("// FILL")
+
+
+def resolve_tool(cfg: dict, key: str) -> Optional[str]:
+    name = cfg.get("tools", {}).get(key, "")
+    if not name:
+        return None
+    direct = Path(name)
+    if direct.is_absolute() and direct.is_file():
+        return str(direct)
+    tool_dir = APP_DIR / cfg.get("tool_dir", "bin")
+    for candidate in (tool_dir / name, APP_DIR / name):
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which(name)
+
+
+def run_cmd(cfg: dict, cmd, timeout: Optional[int] = None) -> Tuple[int, str, str]:
+    try:
+        env = os.environ.copy()
+        bin_dir = str(APP_DIR / cfg.get("tool_dir", "bin"))
+        env["PATH"] = bin_dir + os.pathsep + env["PATH"]
+        kwargs = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = CREATE_NO_WINDOW
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout or cfg["timeouts"]["command"],
+            env=env,
+            **kwargs,
+        )
+        return result.returncode, result.stdout.strip(), result.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "Command timed out"
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+# --------------------------------------------------------------------------
+# http
+# --------------------------------------------------------------------------
+
+_SSL_CTX = ssl._create_unverified_context()
+
+
+def http_get(cfg: dict, url: str, timeout: Optional[int] = None) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "mox-unlocker"})
+    with urllib.request.urlopen(
+        request, timeout=timeout or cfg["timeouts"]["http"], context=_SSL_CTX
+    ) as response:
+        return response.read()
+
+
+def http_download(cfg: dict, url: str, path: Path) -> bool:
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "mox-unlocker"})
+        with urllib.request.urlopen(
+            request, timeout=cfg["timeouts"]["download"], context=_SSL_CTX
+        ) as response, open(path, "wb") as handle:
+            shutil.copyfileobj(response, handle, length=1024 * 1024)
+        return path.is_file() and path.stat().st_size > 0
+    except Exception:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+
+# --------------------------------------------------------------------------
+# GUID extraction (tracev3 scan + RFC4122 confidence scoring)
+# --------------------------------------------------------------------------
+
+UUID_RE = re.compile(
+    r"^[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}$", re.IGNORECASE
+)
+GUID_BYTES_RE = re.compile(
+    rb"([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})"
+)
+BLDB_PATTERNS_UPPER = [b"BLDATABASEMANAGER.SQLITE", b"BLDATABASEMANAGER", b"BLDATABASE"]
+DB_SIGNATURES = [
+    b"BLDatabaseManager",
+    b"BLDatabase",
+    b"BLDatabaseManager.sqlite",
+    b"bookassetd [Database]: Store is at file:///private/var/containers/Shared/SystemGroup",
+]
+
+
+def parse_tracev3_structure(data: bytes):
+    signatures = []
+    for pattern in DB_SIGNATURES:
+        pos = 0
+        while True:
+            pos = data.find(pattern, pos)
+            if pos == -1:
+                break
+            signatures.append(("string", pattern, pos))
+            pos += len(pattern)
+    return signatures
+
+
+def validate_guid_structure(guid: str) -> bool:
+    try:
+        parts = guid.split("-")
+        if len(parts) != 5:
+            return False
+        if len(parts[0]) != 8 or len(parts[1]) != 4 or len(parts[2]) != 4 or len(parts[3]) != 4 or len(parts[4]) != 12:
+            return False
+        if not all(c in "0123456789ABCDEF" for c in guid.replace("-", "")):
+            return False
+        if parts[2][0] != "4":
+            return False
+        if parts[3][0] not in "89AB":
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def get_context_string(data: bytes, start: int, end: int, context_size: int = 50) -> str:
+    context_start = max(0, start - context_size)
+    context_end = min(len(data), end + context_size)
+    return data[context_start:context_end].decode("utf-8", errors="replace")
+
+
+def extract_guid_candidates(data: bytes, context_pos: int, window_size: int = 512):
+    candidates = []
+    start = max(0, context_pos - window_size)
+    end = min(len(data), context_pos + window_size)
+    context_data = data[start:end]
+    for match in GUID_BYTES_RE.finditer(context_data):
+        guid = match.group(1).decode("ascii").upper()
+        relative_pos = match.start() + start - context_pos
+        if validate_guid_structure(guid):
+            candidates.append(
+                {
+                    "guid": guid,
+                    "position": relative_pos,
+                    "context": get_context_string(context_data, match.start(), match.end()),
+                }
+            )
+    return candidates
+
+
+def analyze_guid_confidence(candidates):
+    if not candidates:
+        return None
+    guid_counts = Counter(c["guid"] for c in candidates)
+    scored = []
+    for guid, count in guid_counts.items():
+        score = count * 10
+        positions = [c["position"] for c in candidates if c["guid"] == guid]
+        close_positions = [p for p in positions if abs(p) < 100]
+        if close_positions:
+            score += len(close_positions) * 5
+        before_positions = [p for p in positions if p < 0]
+        if before_positions:
+            score += len(before_positions) * 3
+        scored.append((guid, score, count))
+    scored.sort(key=lambda item: item[1], reverse=True)
+    return scored
+
+
+def scan_tracev3(path: Path) -> Optional[str]:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    signatures = parse_tracev3_structure(data)
+    all_candidates = []
+    for _sig_type, pattern, pos in signatures:
+        if pattern == b"BLDatabaseManager":
+            all_candidates.extend(extract_guid_candidates(data, pos))
+    if not all_candidates:
+        return None
+    scored = analyze_guid_confidence(all_candidates)
+    if not scored:
+        return None
+    return scored[0][0]
+
+
+# --------------------------------------------------------------------------
+# glow widgets
+# --------------------------------------------------------------------------
+
+class RadialGlow(QtWidgets.QWidget):
+    def __init__(self, parent=None, color=QtGui.QColor(0, 230, 118),
+                 max_alpha: int = 60, fx: float = 0.5, fy: float = 0.5,
+                 spread: float = 1.0):
+        super().__init__(parent)
+        self._color = color
+        self._max_alpha = max_alpha
+        self._fx = fx
+        self._fy = fy
+        self._spread = spread
+        self.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, _event):
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        radius = max(w, h) * 0.6 * self._spread
+        gradient = QtGui.QRadialGradient(
+            QtCore.QPointF(w * self._fx, h * self._fy), radius
+        )
+        c = self._color
+        gradient.setColorAt(0.0, QtGui.QColor(c.red(), c.green(), c.blue(), self._max_alpha))
+        gradient.setColorAt(0.55, QtGui.QColor(c.red(), c.green(), c.blue(), self._max_alpha // 3))
+        gradient.setColorAt(1.0, QtGui.QColor(c.red(), c.green(), c.blue(), 0))
+        painter.fillRect(self.rect(), gradient)
+
+
+# --------------------------------------------------------------------------
+# stylesheet
+# --------------------------------------------------------------------------
+
+STYLESHEET = """
+QWidget { font-family: "Segoe UI", "Inter", "DejaVu Sans", sans-serif; }
+QMainWindow#root { background-color: #0b0f0d; }
+QLabel { color: #ffffff; background: transparent; }
+QFrame#introFrame { background-color: #000000; }
+QFrame#homeFrame { background-color: #0b0f0d; }
+QFrame#sideCard, QFrame#logCard, QFrame#chip {
+    background-color: #101613;
+    border: 0.5px solid #2b3a31;
+    border-radius: 20px;
+}
+QFrame#shimmerTrack { background-color: #23302a; border-radius: 10px; }
+QFrame#shimmerBar { background-color: #00e676; border-radius: 10px; }
+QFrame#pbFrame { background-color: #101613; border-radius: 20px; }
+QFrame#progressFrame {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00a152, stop:1 #69f0ae);
+    border-radius: 20px;
+}
+QFrame#overlay { background-color: rgba(0, 0, 0, 140); }
+QFrame#infoCard {
+    background-color: #12201a;
+    border: 0.5px solid #00e676;
+    border-radius: 20px;
+}
+QLabel#infoTitle { color: #00e676; font-size: 14px; font-weight: 700; background: transparent; }
+QLabel#infoBody { color: #d7ffe8; font-size: 10px; font-weight: 700; background: transparent; }
+QLabel#loadingLabel { color: #ffffff; font-size: 13px; font-weight: 700; background: transparent; }
+QLabel#pageTitle { font-size: 26px; font-weight: 700; }
+QLabel#pageSub { font-size: 14px; font-weight: 700; color: #9fe8c0; }
+QLabel#chipLabel { font-size: 11px; font-weight: 700; color: #c9f7de; background: transparent; }
+QPushButton#activateButton {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00a152, stop:1 #00e676);
+    color: #04120a;
+    border: none;
+    border-radius: 20px;
+    font-size: 14px;
+    font-weight: 700;
+}
+QPushButton#activateButton:hover {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00c766, stop:1 #69f0ae);
+}
+QPushButton#activateButton:disabled { background-color: #16241d; color: #5b7a6b; }
+QPushButton#activateButton[state="done"] { background-color: #00e676; color: #04120a; }
+QPushButton#activateButton[state="off"] { background-color: #16241d; color: #5b7a6b; }
+QPushButton#popupBtn {
+    background-color: #00e676;
+    color: #04120a;
+    border: none;
+    border-radius: 12px;
+    font-size: 11px;
+    font-weight: 700;
+}
+QPushButton#popupBtn:hover { background-color: #69f0ae; }
+QListWidget#logList {
+    background-color: transparent;
+    color: #c9f7de;
+    border: none;
+    outline: none;
+    font-size: 10px;
+    font-weight: 700;
+}
+QListWidget#logList::item { padding: 2px 4px; }
+QListWidget#logList::item:selected {
+    background-color: rgba(0, 230, 118, 40);
+    color: #ffffff;
+}
+QScrollBar:vertical { background: #0f1512; width: 9px; margin: 0; }
+QScrollBar::handle:vertical { background: #1f4d36; border-radius: 4px; min-height: 30px; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; width: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
+QToolTip {
+    background-color: #0b0f0d;
+    color: #00e676;
+    border: 1px solid #00e676;
+    padding: 3px;
+}
+"""
+
+
+# --------------------------------------------------------------------------
+# main window
+# --------------------------------------------------------------------------
+
+class MoxMainWindow(QtWidgets.QMainWindow):
+    sig_log = QtCore.pyqtSignal(str)
+    sig_progress = QtCore.pyqtSignal(int)
+    sig_intro_status = QtCore.pyqtSignal(str)
+    sig_device = QtCore.pyqtSignal(dict)
+    sig_home = QtCore.pyqtSignal()
+    sig_info = QtCore.pyqtSignal(str, str, str)
+    sig_loading = QtCore.pyqtSignal(str)
+    sig_button = QtCore.pyqtSignal(str, str)
+    sig_unlock_started = QtCore.pyqtSignal()
+    sig_unlock_finished = QtCore.pyqtSignal(bool)
+
+    def __init__(self, argv=None):
+        super().__init__()
+        self.cli_args = list(argv or [])
+        self._stop = threading.Event()
+        self._found = False
+        self._unlock_running = False
+        self._shimmer_x = 0
+        self._shimmer_dir = 1
+        self._prog_anim = None
+        self.ios_ver = "26.1"
+        self._build_ui()
+        self._connect_signals()
+        self._search_thread = threading.Thread(target=self._search_loop, daemon=True)
+        self._search_thread.start()
+
+    # ------------------------------------------------------------------ ui
+
+    def _build_ui(self):
+        self.setObjectName("root")
+        self.setWindowTitle("mox unlocker")
+        self.setWindowIcon(QtGui.QIcon(str(ASSETS / "icon.ico")))
+        self.resize(1087, 630)
+        self.setMinimumSize(QtCore.QSize(1087, 630))
+        self.setMaximumSize(QtCore.QSize(1087, 630))
+
+        central = QtWidgets.QWidget(self)
+        central.setObjectName("central")
+        central.setFixedSize(1087, 630)
+        self.setCentralWidget(central)
+
+        # ---- home page (added first = bottom of stack)
+        home = QtWidgets.QFrame(central)
+        home.setObjectName("homeFrame")
+        home.setGeometry(QtCore.QRect(0, 0, 1087, 630))
+        self.HomePage = home
+
+        top_glow = RadialGlow(home, max_alpha=45, fx=0.5, fy=0.0, spread=1.2)
+        top_glow.setGeometry(QtCore.QRect(400, 0, 687, 300))
+
+        self.deviceName = QtWidgets.QLabel(home)
+        self.deviceName.setGeometry(QtCore.QRect(40, 22, 601, 52))
+        self.deviceName.setObjectName("pageTitle")
+        self.deviceName.setText("Device Name")
+
+        self.deviceInfo = QtWidgets.QLabel(home)
+        self.deviceInfo.setGeometry(QtCore.QRect(40, 76, 601, 30))
+        self.deviceInfo.setObjectName("pageSub")
+        self.deviceInfo.setText("iOS Version: -, not checked")
+
+        # side card with phone
+        side = QtWidgets.QFrame(home)
+        side.setObjectName("sideCard")
+        side.setGeometry(QtCore.QRect(40, 130, 291, 481))
+        phone = QtWidgets.QLabel(side)
+        phone.setGeometry(QtCore.QRect(25, 20, 241, 441))
+        phone.setScaledContents(True)
+        phone.setPixmap(QtGui.QPixmap(str(ASSETS / "glow_phone.png")))
+
+        # log card
+        log_card = QtWidgets.QFrame(home)
+        log_card.setObjectName("logCard")
+        log_card.setGeometry(QtCore.QRect(350, 130, 721, 351))
+        self.listWidget = QtWidgets.QListWidget(log_card)
+        self.listWidget.setObjectName("logList")
+        self.listWidget.setGeometry(QtCore.QRect(20, 20, 681, 311))
+        self.listWidget.setWordWrap(True)
+
+        # status chips
+        self.activationState = self._make_chip(home, 350, 490, 171, 51,
+                                               "Activation state: No", 12)
+        self.deviceUDID = self._make_chip(home, 530, 490, 371, 51,
+                                          "UDID: ", 11)
+        self.iOSVersion = self._make_chip(home, 910, 490, 161, 51,
+                                          "iOS Version: -", 11)
+
+        # unlock button + progress overlay
+        self.activateButton = QtWidgets.QPushButton(home)
+        self.activateButton.setGeometry(QtCore.QRect(350, 560, 721, 51))
+        self.activateButton.setObjectName("activateButton")
+        self.activateButton.setCursor(QtGui.QCursor(QtCore.Qt.PointingHandCursor))
+        self.activateButton.setText("Unlock")
+        self.activateButton.setProperty("state", "")
+
+        self.pbFrame = QtWidgets.QFrame(home)
+        self.pbFrame.setObjectName("pbFrame")
+        self.pbFrame.setGeometry(QtCore.QRect(350, 560, 721, 51))
+        self.progressFrame = QtWidgets.QFrame(self.pbFrame)
+        self.progressFrame.setObjectName("progressFrame")
+        self.progressFrame.setGeometry(QtCore.QRect(0, 0, 0, 51))
+        self.pbFrame.hide()
+
+        # ---- info popup overlay
+        info_overlay = QtWidgets.QFrame(central)
+        info_overlay.setObjectName("overlay")
+        info_overlay.setGeometry(QtCore.QRect(0, 0, 1087, 630))
+        self.InfoNotification = info_overlay
+        info_card = QtWidgets.QFrame(info_overlay)
+        info_card.setObjectName("infoCard")
+        info_card.setGeometry(QtCore.QRect(770, 40, 301, 161))
+        self.messageTitle = QtWidgets.QLabel(info_card)
+        self.messageTitle.setObjectName("infoTitle")
+        self.messageTitle.setGeometry(QtCore.QRect(14, 12, 273, 30))
+        self.messageTitle.setText("Message Title")
+        self.messageContent = QtWidgets.QLabel(info_card)
+        self.messageContent.setObjectName("infoBody")
+        self.messageContent.setGeometry(QtCore.QRect(14, 44, 273, 74))
+        self.messageContent.setWordWrap(True)
+        self.messageContent.setAlignment(
+            QtCore.Qt.AlignLeading | QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop
+        )
+        self.messageContent.setText("Message content")
+        self.closePopup = QtWidgets.QPushButton(info_card)
+        self.closePopup.setObjectName("popupBtn")
+        self.closePopup.setGeometry(QtCore.QRect(156, 116, 131, 31))
+        self.closePopup.setCursor(QtGui.QCursor(QtCore.Qt.PointingHandCursor))
+        self.closePopup.setText("Close")
+
+        # ---- loading popup overlay
+        load_overlay = QtWidgets.QFrame(central)
+        load_overlay.setObjectName("overlay")
+        load_overlay.setGeometry(QtCore.QRect(0, 0, 1087, 630))
+        self.LoadingNotification = load_overlay
+        load_card = QtWidgets.QFrame(load_overlay)
+        load_card.setObjectName("infoCard")
+        load_card.setGeometry(QtCore.QRect(770, 40, 301, 71))
+        self.loadingText = QtWidgets.QLabel(load_card)
+        self.loadingText.setObjectName("loadingLabel")
+        self.loadingText.setGeometry(QtCore.QRect(14, 10, 273, 51))
+        self.loadingText.setWordWrap(True)
+        self.loadingText.setText("Connecting to server...")
+
+        # ---- intro screen (top of stack)
+        intro = QtWidgets.QFrame(central)
+        intro.setObjectName("introFrame")
+        intro.setGeometry(QtCore.QRect(0, 0, 1087, 630))
+        self.Intro = intro
+
+        bottom_glow = RadialGlow(intro, max_alpha=70, fx=0.5, fy=0.95, spread=1.3)
+        bottom_glow.setGeometry(QtCore.QRect(0, 340, 1087, 290))
+
+        phone_intro = QtWidgets.QLabel(intro)
+        phone_intro.setGeometry(QtCore.QRect(450, 0, 637, 630))
+        phone_intro.setScaledContents(True)
+        phone_intro.setPixmap(QtGui.QPixmap(str(ASSETS / "glow_phone.png")))
+
+        logo = QtWidgets.QLabel(intro)
+        logo.setGeometry(QtCore.QRect(120, 105, 300, 110))
+        logo.setScaledContents(True)
+        logo.setPixmap(QtGui.QPixmap(str(ASSETS / "logo.png")))
+
+        self.welcomeTitle = QtWidgets.QLabel(intro)
+        self.welcomeTitle.setGeometry(QtCore.QRect(100, 225, 431, 80))
+        self.welcomeTitle.setObjectName("pageTitle")
+        self.welcomeTitle.setText("Welcome to mox unlocker!")
+
+        self.welcomeMessage = QtWidgets.QLabel(intro)
+        self.welcomeMessage.setGeometry(QtCore.QRect(100, 300, 421, 111))
+        self.welcomeMessage.setWordWrap(True)
+        self.welcomeMessage.setStyleSheet(
+            "font-size: 15px; font-weight: 700; color: #ffffff; background: transparent;"
+        )
+        self.welcomeMessage.setText(
+            "mox unlocker will help you bypass iCloud on iPhone X - 17 Pro Max. "
+            "To get started, connect your device."
+        )
+
+        self.introStatusLabel = QtWidgets.QLabel(intro)
+        self.introStatusLabel.setGeometry(QtCore.QRect(100, 430, 441, 21))
+        self.introStatusLabel.setAlignment(QtCore.Qt.AlignCenter)
+        self.introStatusLabel.setStyleSheet(
+            "font-size: 14px; font-weight: 700; color: #00e676; background: transparent;"
+        )
+        self.introStatusLabel.setText("Searching for devices...")
+
+        shimmer_track = QtWidgets.QFrame(intro)
+        shimmer_track.setObjectName("shimmerTrack")
+        shimmer_track.setGeometry(QtCore.QRect(170, 470, 311, 21))
+        self.pb1 = QtWidgets.QFrame(shimmer_track)
+        self.pb1.setObjectName("shimmerBar")
+        self.pb1.setGeometry(QtCore.QRect(0, 0, 31, 21))
+
+        self.InfoNotification.hide()
+        self.LoadingNotification.hide()
+
+        # stack order: home < info < loading < intro
+        self.Intro.raise_()
+        self.LoadingNotification.raise_()
+        self.InfoNotification.raise_()
+        self.Intro.raise_()
+
+    def _make_chip(self, parent, x, y, w, h, text, font_size):
+        frame = QtWidgets.QFrame(parent)
+        frame.setObjectName("chip")
+        frame.setGeometry(QtCore.QRect(x, y, w, h))
+        label = QtWidgets.QLabel(frame)
+        label.setObjectName("chipLabel")
+        label.setGeometry(QtCore.QRect(12, 0, w - 24, h))
+        label.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
+        label.setStyleSheet(f"font-size: {font_size}px;")
+        label.setText(text)
+        frame._label = label
+        return label
+
+    # ------------------------------------------------------------- signals
+
+    def _connect_signals(self):
+        self.sig_log.connect(self._on_log)
+        self.sig_progress.connect(self._on_progress)
+        self.sig_intro_status.connect(self.introStatusLabel.setText)
+        self.sig_device.connect(self._on_device)
+        self.sig_home.connect(self._on_home)
+        self.sig_info.connect(self._on_info)
+        self.sig_loading.connect(self._on_loading)
+        self.sig_button.connect(self._on_button)
+        self.sig_unlock_started.connect(self._on_unlock_started)
+        self.sig_unlock_finished.connect(self._on_unlock_finished)
+        self.activateButton.clicked.connect(self.start_unlock)
+        self.closePopup.clicked.connect(self.InfoNotification.hide)
+
+        self._shimmer_timer = QtCore.QTimer(self)
+        self._shimmer_timer.setInterval(30)
+        self._shimmer_timer.timeout.connect(self._shimmer_tick)
+        self._shimmer_timer.start()
+
+    def log(self, message: str):
+        self.sig_log.emit(message)
+
+    @QtCore.pyqtSlot(str)
+    def _on_log(self, message: str):
+        self.listWidget.addItem(message)
+        self.listWidget.scrollToBottom()
+
+    @QtCore.pyqtSlot(int)
+    def _on_progress(self, value: int):
+        target = max(0, min(721, round(value * 7.21)))
+        if self._prog_anim is not None:
+            self._prog_anim.stop()
+        anim = QtCore.QVariantAnimation(self)
+        anim.setStartValue(self.progressFrame.width())
+        anim.setEndValue(target)
+        anim.setDuration(300)
+        anim.setEasingCurve(QtCore.QEasingCurve.OutCubic)
+        anim.valueChanged.connect(
+            lambda v, frame=self.progressFrame: frame.setFixedWidth(int(v))
+        )
+        self._prog_anim = anim
+        anim.start()
+
+    @QtCore.pyqtSlot(dict)
+    def _on_device(self, info: dict):
+        self.deviceName.setText(info.get("DeviceName", "Device"))
+        self.deviceUDID.setText(f"UDID: {info.get('UniqueDeviceID', '')}")
+        version = info.get("ProductVersion", "-")
+        self.ios_ver = version
+        self.iOSVersion.setText(f"iOS Version: {version}")
+        self.deviceInfo.setText(f"iOS Version: {version}")
+        if info.get("ActivationState") == "Activated":
+            self.activationState.setText("Activation state: Yes")
+            self.sig_button.emit("Unlocked", "done")
+            self.log("[*] Your device is already activated!")
+        else:
+            self.activationState.setText("Activation state: No")
+        self.log("[*] Device connected!")
+
+    @QtCore.pyqtSlot()
+    def _on_home(self):
+        self.Intro.hide()
+        self.HomePage.show()
+
+    @QtCore.pyqtSlot(str, str, str)
+    def _on_info(self, title: str, message: str, button_text: str):
+        self.messageTitle.setText(title)
+        self.messageContent.setText(message)
+        self.closePopup.setText(button_text)
+        self.InfoNotification.show()
+        self.InfoNotification.raise_()
+
+    @QtCore.pyqtSlot(str)
+    def _on_loading(self, message: str):
+        if message:
+            self.loadingText.setText(message)
+            self.LoadingNotification.show()
+            self.LoadingNotification.raise_()
+        else:
+            self.LoadingNotification.hide()
+
+    @QtCore.pyqtSlot(str, str)
+    def _on_button(self, text: str, state: str):
+        self.activateButton.setText(text)
+        self.activateButton.setProperty("state", state)
+        self.activateButton.setEnabled(state == "")
+        style = self.activateButton.style()
+        style.unpolish(self.activateButton)
+        style.polish(self.activateButton)
+
+    @QtCore.pyqtSlot()
+    def _on_unlock_started(self):
+        self.activateButton.hide()
+        self.progressFrame.setFixedWidth(0)
+        self.pbFrame.show()
+        self.pbFrame.raise_()
+
+    @QtCore.pyqtSlot(bool)
+    def _on_unlock_finished(self, success: bool):
+        self._unlock_running = False
+        if not success:
+            self.pbFrame.hide()
+            self.activateButton.show()
+            self._on_button("Unlock", "")
+
+    def _shimmer_tick(self):
+        self._shimmer_x += 5 * self._shimmer_dir
+        if self._shimmer_x >= 280:
+            self._shimmer_x = 280
+            self._shimmer_dir = -1
+        elif self._shimmer_x <= 0:
+            self._shimmer_x = 0
+            self._shimmer_dir = 1
+        self.pb1.move(self._shimmer_x, 0)
+
+    # ----------------------------------------------------------- discovery
+
+    def read_device(self, cfg: dict) -> Optional[dict]:
+        exe = resolve_tool(cfg, "ideviceinfo")
+        if not exe:
+            return None
+        code, out, _ = run_cmd(cfg, [exe], timeout=10)
+        if code != 0 or "ERROR:" in out or "No device found" in out:
+            return None
+        info = {}
+        for line in out.splitlines():
+            if ": " in line:
+                key, value = line.split(": ", 1)
+                info[key.strip()] = value.strip()
+        return info if "ProductType" in info else None
+
+    def _search_loop(self):
+        cfg = load_config()
+        missing_logged = False
+        while not self._stop.is_set():
+            try:
+                if not resolve_tool(cfg, "ideviceinfo"):
+                    if not missing_logged:
+                        self.log(
+                            f"[*] ideviceinfo not found — // FILL: drop "
+                            f"{cfg['tools'].get('ideviceinfo', 'ideviceinfo.exe')} into "
+                            f"{APP_DIR / cfg.get('tool_dir', 'bin')} or set tools.ideviceinfo in config.json"
+                        )
+                        self.sig_intro_status.emit("Toolchain missing")
+                        missing_logged = True
+                    time.sleep(2)
+                    continue
+                info = self.read_device(cfg)
+                if not info:
+                    self.sig_intro_status.emit("Searching for devices...")
+                    time.sleep(1.5)
+                    continue
+
+                self.sig_intro_status.emit("Device connected!")
+                self.sig_device.emit(info)
+                time.sleep(0.5)
+
+                self.sig_intro_status.emit("Checking for updates...")
+                self.log("[*] Checking for updates...")
+                self._check_update(cfg)
+                self.sig_home.emit()
+
+                self.log("[*] #### WARNING! ####")
+                self.log(
+                    "[*] Before activating, make sure that the device is connected to the "
+                    "SAME WI-FI NETWORK as the computer. Also make sure that you have "
+                    "disabled DNS, Proxy, VPN, etc."
+                )
+                self._compat_check(cfg, info)
+                break
+            except RuntimeError:
+                return  # window destroyed mid-emit
+
+    def _check_update(self, cfg: dict):
+        url = cfg.get("update_check_url", "")
+        if is_fill(url):
+            self.log("[*] Update check skipped (update_check_url not set).")
+            return
+        try:
+            data = json.loads(http_get(cfg, url).decode("utf-8", "replace"))
+            server_version = float(data.get("version", 0))
+            if server_version > VERSION:
+                self.log(f"[*] Update available! [v{VERSION} ==> v{server_version}]")
+                self.sig_info.emit(
+                    "Update Available!",
+                    f"A new version of mox unlocker {server_version} is available!",
+                    "Okay",
+                )
+            else:
+                self.log("[*] No updates found!")
+        except Exception as exc:
+            self.log(f"[*] Error checking for updates! {exc}")
+
+    def _compat_check(self, cfg: dict, info: dict):
+        api = cfg.get("api_url", "")
+        version = info.get("ProductVersion", "-")
+        if is_fill(api):
+            self.deviceInfo.setText(f"iOS Version: {version}, not checked")
+            self.log("[*] api_url not configured — // FILL: set api_url in config.json to run the compatibility check.")
+            return
+        query = (
+            f"?prd={info.get('ProductType', '')}&guid=GUID&sn=SN&ver={version}"
+        )
+        try:
+            data = json.loads(http_get(cfg, api + query).decode("utf-8", "replace"))
+            supported = bool(data.get("success"))
+        except Exception:
+            supported = False
+        if supported:
+            self.deviceInfo.setText(f"iOS Version: {version}, Supported")
+            self.sig_info.emit("Status", "Your device is supported!", "Close")
+        else:
+            self.deviceInfo.setText(f"iOS Version: {version}, Unsupported")
+            self.sig_button.emit("Unsupported.", "off")
+            self.sig_info.emit("Status", "Your device is unsupported!", "Close")
+
+    # ------------------------------------------------------- device actions
+
+    def restart_device(self, cfg: dict) -> bool:
+        self.log("[*] Rebooting device...")
+        code = 1
+        pym3 = resolve_tool(cfg, "pymobiledevice3")
+        if pym3:
+            code, _, _ = run_cmd(cfg, [pym3, "restart"], timeout=30)
+        if code != 0:
+            diad = resolve_tool(cfg, "idevicediagnostics")
+            if not diad:
+                return False
+            code, _, _ = run_cmd(cfg, [diad, "restart"], timeout=30)
+        return code == 0
+
+    def wait_for_device(self, cfg: dict, timeout: int = 65) -> bool:
+        start = time.time()
+        while time.time() - start < timeout:
+            info = self.read_device(cfg)
+            if info:
+                self.log("[*] Device connected!")
+                time.sleep(cfg["timeouts"].get("post_connect_delay", 12))
+                return True
+            time.sleep(4)
+        self.log("[*] Device did not reconnected!")
+        return False
+
+    def afc(self, cfg: dict, *args, timeout: Optional[int] = None):
+        pym3 = resolve_tool(cfg, "pymobiledevice3")
+        if not pym3:
+            return 1, "", "pymobiledevice3 not found"
+        return run_cmd(cfg, [pym3, "afc", *args], timeout=timeout)
+
+    def reboot_and_wait(self, cfg: dict) -> bool:
+        if not self.restart_device(cfg):
+            code, _, _ = (1, "", "")
+            diad = resolve_tool(cfg, "idevicediagnostics")
+            if diad:
+                code, _, _ = run_cmd(cfg, [diad, "restart"], timeout=30)
+            if code != 0:
+                self.log("[*] Reboot failed! Skipping...")
+                return False
+        deadline = cfg["timeouts"].get("reboot_wait", 300)
+        waited = 0
+        while waited < deadline:
+            time.sleep(5)
+            waited += 5
+            if self.read_device(cfg):
+                self.log("[*] Device reconnected!")
+                time.sleep(10)
+                return True
+        return False
+
+    def find_guid(self, cfg: dict) -> Optional[str]:
+        attempts = int(cfg["timeouts"].get("max_guid_attempts", 3))
+        for attempt in range(1, attempts + 1):
+            self.log(f"[*] Attempt {attempt} / {attempts}")
+            if not (self.restart_device(cfg) and self.wait_for_device(cfg)):
+                self.log("[*] Could not connect to device!")
+                return None
+            with tempfile.TemporaryDirectory() as tmpdir:
+                archive = Path(tmpdir) / "logs"
+                self.log("[*] Collecting device logs ...")
+                pym3 = resolve_tool(cfg, "pymobiledevice3")
+                if not pym3:
+                    self.log("[*] Log collection failed! pymobiledevice3 not found")
+                    return None
+                code, _, err = run_cmd(
+                    cfg,
+                    [pym3, "syslog", "collect", str(archive)],
+                    timeout=cfg["timeouts"].get("syslog_collect", 180),
+                )
+                if code != 0:
+                    self.log(f"[*] Log collection failed! {err}")
+                    if attempt < attempts:
+                        time.sleep(10)
+                    continue
+                trace = archive / "logdata.LiveData.tracev3"
+                if not trace.is_file():
+                    self.log("[*] tracev3 file not found!")
+                    continue
+                guid = scan_tracev3(trace)
+                if guid:
+                    self.log("[*] GUID Found!")
+                    return guid
+                self.log("[*] Could not get GUID!")
+                if attempt < attempts:
+                    time.sleep(10)
+        self.log("[*] Error while searching GUID!")
+        return None
+
+    # ------------------------------------------------------------- unlock
+
+    def start_unlock(self):
+        if self._unlock_running:
+            return
+        self._unlock_running = True
+        self.sig_unlock_started.emit()
+        threading.Thread(target=self._unlock_pipeline, daemon=True).start()
+
+    def get_stage_urls(self, cfg: dict, prd: str, guid: str, sn: str):
+        api = cfg["api_url"]
+        url = f"{api}?prd={prd}&guid={guid}&sn={sn}&ver={self.ios_ver}"
+        try:
+            data = json.loads(http_get(cfg, url).decode("utf-8", "replace"))
+        except Exception:
+            return None, None, None
+        if not data.get("success"):
+            return None, None, None
+        links = data.get("links", {})
+        return (
+            links.get("step1_fixedfile"),
+            links.get("step2_bldatabase"),
+            links.get("step3_final"),
+        )
+
+    def ping_server(self, cfg: dict, prd: str, guid: str, sn: str) -> bool:
+        url = f"{cfg['api_url']}?prd={prd}&guid={guid}&sn={sn}&ver={self.ios_ver}"
+        try:
+            data = json.loads(http_get(cfg, url).decode("utf-8", "replace"))
+            return bool(data.get("success"))
+        except Exception:
+            return False
+
+    def _unlock_pipeline(self):
+        cfg = load_config()
+        ok = False
+        try:
+            ok = self._run_unlock(cfg)
+        except Exception as exc:
+            self.log(f"[*] Error while activating your device! {exc}")
+            ok = False
+        finally:
+            try:
+                self.sig_unlock_finished.emit(ok)
+            except RuntimeError:
+                pass  # window destroyed while pipeline was running
+
+    def _run_unlock(self, cfg: dict) -> bool:
+        self.log("[*] Process started!")
+
+        info = self.read_device(cfg)
+        if not info:
+            self.log("[*] Failed to connect to device!")
+            return False
+        self.log("[*] Successfully connected to device!")
+        self.log("[*] Starting GUID search... This may take a few minutes...")
+        self.sig_progress.emit(20)
+
+        args = self.cli_args
+        only_find = "--only-find-guid" in args
+        custom = next((a for a in args if UUID_RE.match(a)), None)
+
+        if custom:
+            guid = custom.upper()
+            self.log("[*] Detected custom GUID!")
+            self.log(f"[*] Using GUID: {guid}")
+        else:
+            guid = self.find_guid(cfg)
+
+        self.log(f"[*] GUID: {guid}")
+
+        if not guid:
+            self.log("[*] Could not get GUID! ")
+            self.log("[*] Erase your device using Apple Configurator and then try again.")
+            return False
+
+        if only_find:
+            self.log("[*] only-find-guid mode — stopping before activation.")
+            return False
+
+        prd = info.get("ProductType", "")
+        sn = info.get("SerialNumber", "")
+
+        self.sig_loading.emit("Checking server availability...")
+        time.sleep(0.5)
+        reachable = False
+        if not is_fill(cfg.get("api_url", "")):
+            reachable = self.ping_server(cfg, prd, guid, sn)
+        self.sig_loading.emit("")
+        time.sleep(0.2)
+
+        if not reachable:
+            self.log("[*] There is no connection to the server! The server may not be available in your country.")
+            self.log("[*] // FILL: set api_url in config.json to your payload server endpoint.")
+            self.sig_info.emit("Status", "Server is not available!", "Close")
+            return False
+
+        self.log("[*] Requesting payload...")
+        stage1_url, stage2_url, stage3_url = self.get_stage_urls(cfg, prd, guid, sn)
+        if not stage1_url or not stage2_url or not stage3_url:
+            self.log("[*] Failed to get URLs from server!")
+            return False
+
+        self.sig_progress.emit(30)
+        self.log("[*] Pre-loading payload...")
+        for stage_name, stage_url in (("stage1", stage1_url),
+                                      ("stage2", stage2_url),
+                                      ("stage3", stage3_url)):
+            temp_file = APP_DIR / f"temp_{stage_name}"
+            if not http_download(cfg, stage_url, temp_file):
+                self.log("[*] Failed to pre-load!")
+                return False
+            temp_file.unlink(missing_ok=True)
+            time.sleep(1)
+
+        self.sig_progress.emit(50)
+        self.log("[*] Downloading files...")
+        local_db = APP_DIR / "downloads.28.sqlitedb"
+        local_db.unlink(missing_ok=True)
+        if not http_download(cfg, stage3_url, local_db):
+            self.log("[*] Failed to download payload!")
+            return False
+
+        self.sig_progress.emit(55)
+        self.log("[*] Validating downloaded files...")
+        try:
+            conn = sqlite3.connect(str(local_db))
+            try:
+                res = conn.execute(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='asset'"
+                )
+                if res.fetchone()[0] == 0:
+                    raise Exception("Invalid DB - no asset table found")
+                res = conn.execute("SELECT COUNT(*) FROM asset")
+                if res.fetchone()[0] == 0:
+                    raise Exception("Invalid DB - no records in asset table")
+                self.log("[*] Database validated.")
+                conn.execute("SELECT pid, url, local_path FROM asset")
+                self.log("[*] Please wait...")
+            finally:
+                conn.close()
+        except Exception:
+            self.log("[*] Invalid database!")
+            return False
+
+        self.sig_progress.emit(65)
+        self.log("[*] Uploading payload...")
+        target = "/Downloads/downloads.28.sqlitedb"
+        self.afc(cfg, "rm", target)
+        code, _, err = self.afc(cfg, "push", str(local_db), target, timeout=120)
+        if code != 0:
+            self.log(f"[*] Error while uploading! {err}")
+            return False
+        self.log("[*] Uploaded!")
+        self.log("[*] Payload successfully deployed!")
+
+        self.sig_progress.emit(75)
+        self.log("[*] Cleaning up files and scanning for old files ...")
+        for old_file in (
+            "/iTunes_Control/iTunes/iTunesMetadata.plist",
+            "/Books/asset.epub",
+            "/iTunes_Control/iTunes/iTunesMetadata.plist.ext",
+        ):
+            code, _, _ = self.afc(cfg, "rm", old_file)
+            if code == 0:
+                self.log(f"[*] Deleted old {old_file.rsplit('/', 1)[-1]} !")
+            else:
+                self.log("[*] Old file not found, continuing ...")
+
+        for wal_file in (
+            "/Downloads/downloads.28.sqlitedb-wal",
+            "/Downloads/downloads.28.sqlitedb-shm",
+        ):
+            code, _, err = self.afc(cfg, "rm", wal_file)
+            if code == 0:
+                self.log("[*] Removed files!")
+            elif "ENOENT" not in err and "No such file" not in err:
+                self.log("[*] Error while removing files. Skipping...")
+            else:
+                self.log(f"[*] {wal_file} not present!")
+
+        self.sig_progress.emit(80)
+        self.log("[*] Rebooting device...")
+        if not self.reboot_and_wait(cfg):
+            self.log("[*] Reboot failed! Skipping...")
+
+        self.log("[*] Waiting 50s for iTunesMetadata.plist...")
+        for _ in range(10):
+            time.sleep(5)
+
+        src = "/iTunes_Control/iTunes/iTunesMetadata.plist"
+        dst_books = "/Books/iTunesMetadata.plist"
+
+        self.log("[*] Copying files...")
+        if self._afc_copy(cfg, src, dst_books):
+            self.log("[*] Successfully copied!")
+            self.sig_progress.emit(89)
+        else:
+            self.log("[*] iTunesMetadata.plist not found!")
+            self.log(
+                "[*] Make sure that the device is connected to the SAME WI-FI NETWORK "
+                "as the computer"
+            )
+            self.log("[*] Error while activating your device!")
+            return False
+
+        self.log("[*] Rebooting...")
+        if not self.reboot_and_wait(cfg):
+            self.log("[*] Reboot failed! Skipping...")
+
+        self.sig_progress.emit(90)
+        self.log("[*] Copying files...")
+        if self._afc_copy(cfg, dst_books, src):
+            self.log("[*] Successfully copied files!")
+        else:
+            self.log("[*] Failed to copy files!")
+
+        self.log("[*] Waiting 15s for bookassetd...")
+        self.sig_progress.emit(96)
+        time.sleep(40)
+
+        self.log("[*] Rebooting...")
+        self.reboot_and_wait(cfg)
+
+        self.sig_progress.emit(100)
+        time.sleep(4)
+        self.log("[*] Done! Activate your device as usual.")
+        self.sig_info.emit("Done!", "Activate your device as usual.", "Close")
+        return True
+
+    def _afc_copy(self, cfg: dict, src_path: str, dst_path: str) -> bool:
+        tmp = Path(tempfile.gettempdir()) / "mox_plist_copy.tmp"
+        code, _, _ = self.afc(cfg, "pull", src_path, str(tmp), timeout=60)
+        if code != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            tmp.unlink(missing_ok=True)
+            return False
+        code2, _, _ = self.afc(cfg, "push", str(tmp), dst_path, timeout=60)
+        tmp.unlink(missing_ok=True)
+        return code2 == 0
+
+    # -------------------------------------------------------------- misc
+
+    def closeEvent(self, event):
+        self._stop.set()
+        if hasattr(self, "_shimmer_timer"):
+            self._shimmer_timer.stop()
+        thread = getattr(self, "_search_thread", None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=4)
+        super().closeEvent(event)
+
+
+def main():
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(0)
+        except Exception:
+            pass
+    app = QtWidgets.QApplication(sys.argv)
+    app.setStyle("Fusion")
+    app.setStyleSheet(STYLESHEET)
+    app.setFont(QtGui.QFont("Segoe UI", 10))
+    window = MoxMainWindow(argv=sys.argv[1:])
+    window.show()
+    sys.exit(app.exec_())
+
+
+if __name__ == "__main__":
+    main()
