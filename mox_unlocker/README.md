@@ -6,10 +6,10 @@ Green GUI rebuild of the R1nderPest A12+ activation flow, plus a Path B session-
 
 | button | what it runs |
 | --- | --- |
-| **UNLOCK MIXED** | file stage (R1nderPest payload pipeline, needs `api_url`) → signal stage (Path B). Either stage succeeding counts as success; the log states honestly which one landed. |
+| **UNLOCK MIXED** | signal stage (Path B, SIM-preserving) runs first; if it fails, file stage (R1nderPest payload pipeline, needs `api_url`) runs as fallback. If the signal stage lands, the file stage is skipped — device is activated with working SIM. The log states honestly which one landed. |
 | **PATH B** | signal stage only: DFU → recovery → `PWND:[checkm8]` serial marker → reboot normal → offline drmHandshake → A12+ activation record (`SessionMode=true`, SEP fields empty) → `HandleActivationInfoWithSessionRequest` → best-effort afc2 cleanup → `GetActivationState` verify. |
 
-Signal stage requirements: A12+, **iOS 12 – 26.1** (26.2+ removed the offline session path from `mobileactivationd`), device in DFU when the stage starts, `libusb-1.0.dll` in `bin/` (DFU/recovery USB backend). Path B is tethered per upstream — re-run after a reboot. Cellular (calls/SMS/data) is preserved because the record is a real session activation, not a file shuffle.
+Signal stage requirements: A12+, **iOS 12 – 26.1** (26.2+ removed the offline session path from `mobileactivationd`), device in DFU when the stage starts, `libusb-1.0.dll` in `bin/` (DFU/recovery USB backend). Path B is tethered per upstream — re-run after a reboot. Cellular (calls/SMS/data) is preserved because the record is a real session activation, not a file shuffle. The GUI logs `kSIMStatus` on connect, before and after every stage, so SIM survival is visible in the log — nothing in either stage writes baseband/NV/SEP data.
 
 ## File stage requirements
 

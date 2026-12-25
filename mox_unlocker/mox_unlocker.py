@@ -29,7 +29,7 @@ from typing import Optional, Tuple
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-VERSION = 1.1
+VERSION = 1.2
 
 # --------------------------------------------------------------------------
 # paths
@@ -283,6 +283,7 @@ def scan_tracev3(path: Path) -> Optional[str]:
 # Path B: offline session activation (signal stage) — protocol port
 # --------------------------------------------------------------------------
 
+SIGNAL_MIN_IOS = (12, 0)
 SIGNAL_MAX_IOS = (26, 1)
 
 PURPLEBUDDY_XML = (
@@ -308,12 +309,12 @@ def parse_ios_version(text: str) -> Optional[Tuple[int, ...]]:
 
 
 def is_signal_supported(version_text: str) -> bool:
-    """iOS 12-26.1: offline session path exists. 26.2+: removed by Apple."""
+    """iOS 12-26.1: offline session path exists. <12: no drmHandshake session. 26.2+: removed by Apple."""
     ver = parse_ios_version(version_text)
     if ver is None:
         return False
     padded = ver + (0,) * (3 - len(ver))
-    return padded[:2] <= SIGNAL_MAX_IOS
+    return SIGNAL_MIN_IOS <= padded[:2] <= SIGNAL_MAX_IOS
 
 
 def build_offline_handshake(session_info: dict, udid: str) -> dict:
@@ -817,6 +818,8 @@ class MoxMainWindow(QtWidgets.QMainWindow):
         else:
             self.activationState.setText("Activation state: No")
         self.log("[*] Device connected!")
+        sim = info.get("kSIMStatus") or info.get("SIMStatus") or ""
+        self.log(f"[*] SIM: {sim or 'not readable — wifi-only or no SIM inserted'}")
 
     @QtCore.pyqtSlot()
     def _on_home(self):
@@ -1119,24 +1122,23 @@ class MoxMainWindow(QtWidgets.QMainWindow):
                 ok = self._run_signal(cfg)
                 self.log("[*] PATH B result: " + ("OK" if ok else "FAILED"))
             else:
-                self.log("[*] === MIXED: file stage + signal stage ===")
-                if is_fill(cfg.get("api_url", "")):
-                    self.log("[*] MIXED: api_url not configured — file stage skipped // FILL: set api_url in config.json")
-                    file_ok = False
-                else:
-                    file_ok = self._run_unlock_file(cfg)
-                self.log("[*] MIXED file stage: " + ("OK" if file_ok else "FAILED"))
+                self.log("[*] === MIXED: signal stage first (SIM preserved), file stage as fallback ===")
                 signal_ok = self._run_signal(cfg)
                 self.log("[*] MIXED signal stage: " + ("OK" if signal_ok else "FAILED"))
-                ok = file_ok or signal_ok
-                if file_ok and signal_ok:
-                    self.log("[*] MIXED: both stages OK — bypass + SIM active")
-                elif file_ok:
-                    self.log("[*] MIXED: file bypass active — SIM will NOT work")
-                elif signal_ok:
-                    self.log("[*] MIXED: session activation active — SIM preserved")
-                else:
+                file_ok = False
+                if signal_ok:
+                    self.log("[*] MIXED: session activation active — SIM preserved, file stage not needed")
+                elif is_fill(cfg.get("api_url", "")):
+                    self.log("[*] MIXED: api_url not configured — file stage skipped // FILL: set api_url in config.json")
                     self.log("[*] MIXED: both stages failed")
+                else:
+                    file_ok = self._run_unlock_file(cfg)
+                    self.log("[*] MIXED file stage: " + ("OK" if file_ok else "FAILED"))
+                    if file_ok:
+                        self.log("[*] MIXED: file bypass active — SIM will NOT work, run PATH B for working SIM")
+                    else:
+                        self.log("[*] MIXED: both stages failed")
+                ok = signal_ok or file_ok
         except Exception as exc:
             self.log(f"[*] Error while activating your device! {exc}")
             ok = False
@@ -1360,6 +1362,14 @@ class MoxMainWindow(QtWidgets.QMainWindow):
             else:
                 self.log("[*] SIGNAL 4/10: no IMEI/MEID readable — wifi-only or unreadable")
 
+            sim_before = ""
+            try:
+                sim_before = await lockdown.get_value(key="kSIMStatus") or ""
+            except Exception:
+                pass
+            if sim_before:
+                self.log(f"[*] SIGNAL 4/10: SIM status before = {sim_before}")
+
             udid = lockdown.udid or ""
             if not udid:
                 try:
@@ -1477,6 +1487,17 @@ class MoxMainWindow(QtWidgets.QMainWindow):
             self.log(f"[*] SIGNAL: activation state = {state}")
             if state == "Activated":
                 self.log("[*] SIGNAL: PASSED — device activated, cellular preserved")
+                sim_after = ""
+                try:
+                    sim_after = await lockdown.get_value(key="kSIMStatus") or ""
+                except Exception:
+                    pass
+                if sim_after and sim_before and sim_after == sim_before:
+                    self.log(f"[*] SIGNAL: SIM preserved — {sim_after}")
+                elif sim_after:
+                    self.log(f"[*] SIGNAL: SIM status after = {sim_after} (before = {sim_before or '?'})")
+                else:
+                    self.log("[*] SIGNAL: SIM status unreadable after activation — verify dialer/signal on the device")
                 self.sig_progress.emit(100)
                 return True
             self.log("[*] SIGNAL: FAILED — device is not activated")
@@ -1495,6 +1516,8 @@ class MoxMainWindow(QtWidgets.QMainWindow):
             self.log("[*] Failed to connect to device!")
             return False
         self.log("[*] Successfully connected to device!")
+        sim_before = info.get("kSIMStatus") or info.get("SIMStatus") or ""
+        self.log(f"[*] SIM before file stage: {sim_before or 'not readable'}")
         self.log("[*] Starting GUID search... This may take a few minutes...")
         self.sig_progress.emit(20)
 
@@ -1666,6 +1689,12 @@ class MoxMainWindow(QtWidgets.QMainWindow):
 
         self.sig_progress.emit(100)
         time.sleep(4)
+        end_info = self.read_device(cfg) or {}
+        sim_after = end_info.get("kSIMStatus") or end_info.get("SIMStatus") or ""
+        if sim_after and sim_before and sim_after == sim_before:
+            self.log(f"[*] SIM unchanged after file stage: {sim_after}")
+        elif sim_after:
+            self.log(f"[*] SIM after file stage: {sim_after} (before = {sim_before or '?'})")
         self.log("[*] Done! Activate your device as usual.")
         self.sig_info.emit("Done!", "Activate your device as usual.", "Close")
         return True
