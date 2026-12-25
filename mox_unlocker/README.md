@@ -1,6 +1,6 @@
 # mox unlocker
 
-Green GUI rebuild of the R1nderPest A12+ activation flow, plus a Path B session-activation stage (offline drmHandshake) for working SIM. PyQt5, single file, config-driven.
+Modern light GUI rebuild of the R1nderPest A12+ activation flow, plus a Path B session-activation stage (offline drmHandshake) for working SIM. Bright indigo/cyan accents, rounded cards, non-stretched app icon and phone artwork. PyQt5, single file, config-driven.
 
 ## Buttons
 
@@ -10,6 +10,12 @@ Green GUI rebuild of the R1nderPest A12+ activation flow, plus a Path B session-
 | **PATH B** | signal stage only: DFU → recovery → `PWND:[checkm8]` serial marker → reboot normal → offline drmHandshake → A12+ activation record (`SessionMode=true`, SEP fields empty) → `HandleActivationInfoWithSessionRequest` → best-effort afc2 cleanup → `GetActivationState` verify. |
 
 Signal stage requirements: A12+, **iOS 12 – 26.1** (26.2+ removed the offline session path from `mobileactivationd`), device in DFU when the stage starts, `libusb-1.0.dll` in `bin/` (DFU/recovery USB backend). Path B is tethered per upstream — re-run after a reboot. Cellular (calls/SMS/data) is preserved because the record is a real session activation, not a file shuffle. The GUI logs `kSIMStatus` on connect, before and after every stage, so SIM survival is visible in the log — nothing in either stage writes baseband/NV/SEP data.
+
+## Interface and toolchain status
+
+The intro and device screens use a light background, white cards, indigo/cyan buttons and transparent image assets. The app icon is no longer stretched to fit the welcome layout.
+
+If the intro says **Toolchain missing**, the GUI is working correctly but `ideviceinfo` is not installed/discoverable yet. Put `ideviceinfo.exe` in `bin/` next to the executable, or set an absolute path in `config.json -> tools.ideviceinfo`. The status card shows this instruction directly; it is not an icon or a device-detection error.
 
 ## File stage requirements
 
@@ -32,7 +38,7 @@ Signal stage requirements: A12+, **iOS 12 – 26.1** (26.2+ removed the offline 
 ## Build
 
 ```
-pip install PyQt5 pyinstaller pymobiledevice3
+pip install PyQt5==5.15.10 pyinstaller pymobiledevice3
 pyinstaller --noconfirm --onefile --windowed --icon "assets/icon.ico" --name "moxunlocker" --add-data "assets;assets/" mox_unlocker.py
 ```
 

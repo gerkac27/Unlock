@@ -29,7 +29,7 @@ from typing import Optional, Tuple
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-VERSION = 1.2
+VERSION = 1.3
 
 # --------------------------------------------------------------------------
 # paths
@@ -44,6 +44,16 @@ else:
 
 ASSETS = RESOURCE_DIR / "assets"
 CONFIG_PATH = APP_DIR / "config.json"
+
+
+def asset_pixmap(name: str, width: int, height: int) -> QtGui.QPixmap:
+    """Load an asset without stretching it to the label's aspect ratio."""
+    pixmap = QtGui.QPixmap(str(ASSETS / name))
+    if pixmap.isNull():
+        return pixmap
+    return pixmap.scaled(
+        width, height, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation
+    )
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -420,8 +430,28 @@ def _find_irecv(is_recovery: bool, deadline: float):
 # glow widgets
 # --------------------------------------------------------------------------
 
+class PixmapLabel(QtWidgets.QLabel):
+    """Image-only label with a genuinely transparent background."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAutoFillBackground(False)
+        self.setAttribute(QtCore.Qt.WA_TranslucentBackground)
+        self.setAlignment(QtCore.Qt.AlignCenter)
+
+    def paintEvent(self, _event):
+        pixmap = self.pixmap()
+        if pixmap is None or pixmap.isNull():
+            return
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.SmoothPixmapTransform)
+        x = (self.width() - pixmap.width()) // 2
+        y = (self.height() - pixmap.height()) // 2
+        painter.drawPixmap(x, y, pixmap)
+
+
 class RadialGlow(QtWidgets.QWidget):
-    def __init__(self, parent=None, color=QtGui.QColor(0, 230, 118),
+    def __init__(self, parent=None, color=QtGui.QColor("#6366f1"),
                  max_alpha: int = 60, fx: float = 0.5, fy: float = 0.5,
                  spread: float = 1.0):
         super().__init__(parent)
@@ -452,80 +482,103 @@ class RadialGlow(QtWidgets.QWidget):
 # --------------------------------------------------------------------------
 
 STYLESHEET = """
-QWidget { font-family: "Segoe UI", "Inter", "DejaVu Sans", sans-serif; }
-QMainWindow#root { background-color: #0b0f0d; }
-QLabel { color: #ffffff; background: transparent; }
-QFrame#introFrame { background-color: #000000; }
-QFrame#homeFrame { background-color: #0b0f0d; }
-QFrame#sideCard, QFrame#logCard, QFrame#chip {
-    background-color: #101613;
-    border: 0.5px solid #2b3a31;
-    border-radius: 20px;
+QWidget {
+    font-family: "Segoe UI", "Inter", "DejaVu Sans", sans-serif;
+    color: #172033;
 }
-QFrame#shimmerTrack { background-color: #23302a; border-radius: 10px; }
-QFrame#shimmerBar { background-color: #00e676; border-radius: 10px; }
-QFrame#pbFrame { background-color: #101613; border-radius: 20px; }
+QMainWindow#root, QFrame#homeFrame, QFrame#introFrame { background-color: #f5f7fb; }
+QLabel { color: #172033; background: transparent; }
+QFrame#sideCard, QFrame#logCard, QFrame#chip, QFrame#statusCard {
+    background-color: #ffffff;
+    border: 1px solid #e2e8f0;
+    border-radius: 18px;
+}
+QFrame#statusCard { border-color: #c7d2fe; }
+QFrame#shimmerTrack { background-color: #e2e8f0; border-radius: 5px; }
+QFrame#shimmerBar { background-color: #6366f1; border-radius: 5px; }
+QFrame#pbFrame { background-color: #ffffff; border: 1px solid #e2e8f0; border-radius: 18px; }
 QFrame#progressFrame {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00a152, stop:1 #69f0ae);
-    border-radius: 20px;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4f46e5, stop:1 #06b6d4);
+    border-radius: 18px;
 }
-QFrame#overlay { background-color: rgba(0, 0, 0, 140); }
+QFrame#overlay { background-color: rgba(15, 23, 42, 70); }
 QFrame#infoCard {
-    background-color: #12201a;
-    border: 0.5px solid #00e676;
-    border-radius: 20px;
+    background-color: #ffffff;
+    border: 1px solid #c7d2fe;
+    border-radius: 18px;
 }
-QLabel#infoTitle { color: #00e676; font-size: 14px; font-weight: 700; background: transparent; }
-QLabel#infoBody { color: #d7ffe8; font-size: 10px; font-weight: 700; background: transparent; }
-QLabel#loadingLabel { color: #ffffff; font-size: 13px; font-weight: 700; background: transparent; }
-QLabel#pageTitle { font-size: 26px; font-weight: 700; }
-QLabel#pageSub { font-size: 14px; font-weight: 700; color: #9fe8c0; }
-QLabel#chipLabel { font-size: 11px; font-weight: 700; color: #c9f7de; background: transparent; }
+QLabel#brandLabel { color: #4f46e5; font-size: 18px; font-weight: 700; }
+QLabel#cardTitle { color: #64748b; font-size: 11px; font-weight: 700; }
+QLabel#infoTitle { color: #4f46e5; font-size: 15px; font-weight: 700; background: transparent; }
+QLabel#infoBody { color: #475569; font-size: 11px; font-weight: 400; background: transparent; }
+QLabel#loadingLabel { color: #334155; font-size: 13px; font-weight: 500; background: transparent; }
+QLabel#pageTitle { color: #0f172a; font-size: 30px; font-weight: 700; }
+QLabel#pageSub { font-size: 14px; font-weight: 400; color: #64748b; }
+QLabel#chipLabel { font-size: 11px; font-weight: 600; color: #475569; background: transparent; }
 QPushButton#activateButton {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00a152, stop:1 #00e676);
-    color: #04120a;
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #4f46e5, stop:1 #7c3aed);
+    color: #ffffff;
     border: none;
-    border-radius: 20px;
+    border-radius: 14px;
     font-size: 14px;
     font-weight: 700;
 }
 QPushButton#activateButton:hover {
-    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #00c766, stop:1 #69f0ae);
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #6366f1, stop:1 #8b5cf6);
 }
-QPushButton#activateButton:disabled { background-color: #16241d; color: #5b7a6b; }
-QPushButton#activateButton[state="done"] { background-color: #00e676; color: #04120a; }
-QPushButton#activateButton[state="off"] { background-color: #16241d; color: #5b7a6b; }
-QPushButton#popupBtn {
-    background-color: #00e676;
-    color: #04120a;
+QPushButton#activateButton:pressed {
+    background-color: #4338ca;
+}
+QPushButton#activateButton:disabled { background-color: #e2e8f0; color: #94a3b8; }
+QPushButton#activateButton[state="done"] {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0891b2, stop:1 #06b6d4);
+    color: #ffffff;
+}
+QPushButton#activateButton[state="off"] { background-color: #e2e8f0; color: #94a3b8; }
+QPushButton#pathBButton {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0891b2, stop:1 #06b6d4);
+    color: #ffffff;
     border: none;
-    border-radius: 12px;
+    border-radius: 14px;
+    font-size: 14px;
+    font-weight: 700;
+}
+QPushButton#pathBButton:hover {
+    background-color: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0e7490, stop:1 #22d3ee);
+}
+QPushButton#pathBButton:pressed { background-color: #0e7490; }
+QPushButton#pathBButton:disabled { background-color: #e2e8f0; color: #94a3b8; }
+QPushButton#popupBtn {
+    background-color: #4f46e5;
+    color: #ffffff;
+    border: none;
+    border-radius: 10px;
     font-size: 11px;
     font-weight: 700;
 }
-QPushButton#popupBtn:hover { background-color: #69f0ae; }
+QPushButton#popupBtn:hover { background-color: #6366f1; }
 QListWidget#logList {
     background-color: transparent;
-    color: #c9f7de;
+    color: #334155;
     border: none;
     outline: none;
-    font-size: 10px;
-    font-weight: 700;
+    font-size: 11px;
+    font-weight: 400;
 }
-QListWidget#logList::item { padding: 2px 4px; }
+QListWidget#logList::item { padding: 3px 5px; }
 QListWidget#logList::item:selected {
-    background-color: rgba(0, 230, 118, 40);
-    color: #ffffff;
+    background-color: #e0e7ff;
+    color: #312e81;
 }
-QScrollBar:vertical { background: #0f1512; width: 9px; margin: 0; }
-QScrollBar::handle:vertical { background: #1f4d36; border-radius: 4px; min-height: 30px; }
+QScrollBar:vertical { background: #f1f5f9; width: 9px; margin: 0; }
+QScrollBar::handle:vertical { background: #a5b4fc; border-radius: 4px; min-height: 30px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; width: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 QToolTip {
-    background-color: #0b0f0d;
-    color: #00e676;
-    border: 1px solid #00e676;
-    padding: 3px;
+    background-color: #ffffff;
+    color: #4f46e5;
+    border: 1px solid #c7d2fe;
+    padding: 5px;
 }
 """
 
@@ -583,16 +636,18 @@ class MoxMainWindow(QtWidgets.QMainWindow):
         home.setGeometry(QtCore.QRect(0, 0, 1087, 630))
         self.HomePage = home
 
-        top_glow = RadialGlow(home, max_alpha=45, fx=0.5, fy=0.0, spread=1.2)
+        top_glow = RadialGlow(
+            home, color=QtGui.QColor("#818cf8"), max_alpha=28, fx=0.5, fy=0.0, spread=1.2
+        )
         top_glow.setGeometry(QtCore.QRect(400, 0, 687, 300))
 
         self.deviceName = QtWidgets.QLabel(home)
-        self.deviceName.setGeometry(QtCore.QRect(40, 22, 601, 52))
+        self.deviceName.setGeometry(QtCore.QRect(40, 22, 701, 52))
         self.deviceName.setObjectName("pageTitle")
         self.deviceName.setText("Device Name")
 
         self.deviceInfo = QtWidgets.QLabel(home)
-        self.deviceInfo.setGeometry(QtCore.QRect(40, 76, 601, 30))
+        self.deviceInfo.setGeometry(QtCore.QRect(40, 76, 701, 30))
         self.deviceInfo.setObjectName("pageSub")
         self.deviceInfo.setText("iOS Version: -, not checked")
 
@@ -600,18 +655,21 @@ class MoxMainWindow(QtWidgets.QMainWindow):
         side = QtWidgets.QFrame(home)
         side.setObjectName("sideCard")
         side.setGeometry(QtCore.QRect(40, 130, 291, 481))
-        phone = QtWidgets.QLabel(side)
+        phone = PixmapLabel(side)
         phone.setGeometry(QtCore.QRect(25, 20, 241, 441))
-        phone.setScaledContents(True)
-        phone.setPixmap(QtGui.QPixmap(str(ASSETS / "glow_phone.png")))
+        phone.setPixmap(asset_pixmap("glow_phone.png", 241, 441))
 
         # log card
         log_card = QtWidgets.QFrame(home)
         log_card.setObjectName("logCard")
         log_card.setGeometry(QtCore.QRect(350, 130, 721, 351))
+        log_title = QtWidgets.QLabel(log_card)
+        log_title.setObjectName("cardTitle")
+        log_title.setGeometry(QtCore.QRect(20, 12, 300, 24))
+        log_title.setText("ACTIVITY")
         self.listWidget = QtWidgets.QListWidget(log_card)
         self.listWidget.setObjectName("logList")
-        self.listWidget.setGeometry(QtCore.QRect(20, 20, 681, 311))
+        self.listWidget.setGeometry(QtCore.QRect(20, 45, 681, 286))
         self.listWidget.setWordWrap(True)
 
         # status chips
@@ -632,7 +690,7 @@ class MoxMainWindow(QtWidgets.QMainWindow):
 
         self.pathBButton = QtWidgets.QPushButton(home)
         self.pathBButton.setGeometry(QtCore.QRect(716, 560, 355, 51))
-        self.pathBButton.setObjectName("activateButton")
+        self.pathBButton.setObjectName("pathBButton")
         self.pathBButton.setCursor(QtGui.QCursor(QtCore.Qt.PointingHandCursor))
         self.pathBButton.setText("PATH B")
         self.pathBButton.setProperty("state", "")
@@ -691,49 +749,70 @@ class MoxMainWindow(QtWidgets.QMainWindow):
         intro.setGeometry(QtCore.QRect(0, 0, 1087, 630))
         self.Intro = intro
 
-        bottom_glow = RadialGlow(intro, max_alpha=70, fx=0.5, fy=0.95, spread=1.3)
-        bottom_glow.setGeometry(QtCore.QRect(0, 340, 1087, 290))
+        intro_glow = RadialGlow(
+            intro, color=QtGui.QColor("#c7d2fe"), max_alpha=42, fx=0.2, fy=0.2, spread=1.1
+        )
+        intro_glow.setGeometry(QtCore.QRect(-120, -80, 650, 520))
+        bottom_glow = RadialGlow(
+            intro, color=QtGui.QColor("#67e8f9"), max_alpha=38, fx=0.8, fy=0.95, spread=1.3
+        )
+        bottom_glow.setGeometry(QtCore.QRect(500, 300, 587, 330))
 
-        phone_intro = QtWidgets.QLabel(intro)
-        phone_intro.setGeometry(QtCore.QRect(450, 0, 637, 630))
-        phone_intro.setScaledContents(True)
-        phone_intro.setPixmap(QtGui.QPixmap(str(ASSETS / "glow_phone.png")))
+        phone_intro = PixmapLabel(intro)
+        phone_intro.setGeometry(QtCore.QRect(565, 20, 470, 590))
+        phone_intro.setPixmap(asset_pixmap("glow_phone.png", 470, 590))
 
-        logo = QtWidgets.QLabel(intro)
-        logo.setGeometry(QtCore.QRect(120, 105, 300, 110))
-        logo.setScaledContents(True)
-        logo.setPixmap(QtGui.QPixmap(str(ASSETS / "logo.png")))
+        logo = PixmapLabel(intro)
+        logo.setGeometry(QtCore.QRect(80, 58, 72, 72))
+        logo.setPixmap(asset_pixmap("logo.png", 72, 72))
+
+        brand_label = QtWidgets.QLabel(intro)
+        brand_label.setObjectName("brandLabel")
+        brand_label.setGeometry(QtCore.QRect(166, 76, 300, 36))
+        brand_label.setText("mox unlocker")
 
         self.welcomeTitle = QtWidgets.QLabel(intro)
-        self.welcomeTitle.setGeometry(QtCore.QRect(100, 225, 431, 80))
+        self.welcomeTitle.setGeometry(QtCore.QRect(80, 165, 500, 90))
         self.welcomeTitle.setObjectName("pageTitle")
-        self.welcomeTitle.setText("Welcome to mox unlocker!")
+        self.welcomeTitle.setText("Welcome to mox unlocker")
 
         self.welcomeMessage = QtWidgets.QLabel(intro)
-        self.welcomeMessage.setGeometry(QtCore.QRect(100, 300, 421, 111))
+        self.welcomeMessage.setGeometry(QtCore.QRect(80, 265, 480, 90))
         self.welcomeMessage.setWordWrap(True)
         self.welcomeMessage.setStyleSheet(
-            "font-size: 15px; font-weight: 700; color: #ffffff; background: transparent;"
+            "font-size: 16px; font-weight: 400; color: #475569; background: transparent;"
         )
         self.welcomeMessage.setText(
-            "mox unlocker will help you bypass iCloud on iPhone X - 17 Pro Max. "
-            "To get started, connect your device."
+            "iCloud activation for iPhone X – 17 Pro Max. "
+            "Connect your device to get started."
         )
 
-        self.introStatusLabel = QtWidgets.QLabel(intro)
-        self.introStatusLabel.setGeometry(QtCore.QRect(100, 430, 441, 21))
-        self.introStatusLabel.setAlignment(QtCore.Qt.AlignCenter)
+        status_card = QtWidgets.QFrame(intro)
+        status_card.setObjectName("statusCard")
+        status_card.setGeometry(QtCore.QRect(80, 390, 470, 142))
+
+        self.introStatusLabel = QtWidgets.QLabel(status_card)
+        self.introStatusLabel.setGeometry(QtCore.QRect(24, 18, 422, 28))
+        self.introStatusLabel.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
         self.introStatusLabel.setStyleSheet(
-            "font-size: 14px; font-weight: 700; color: #00e676; background: transparent;"
+            "font-size: 16px; font-weight: 700; color: #4f46e5; background: transparent;"
         )
         self.introStatusLabel.setText("Searching for devices...")
 
-        shimmer_track = QtWidgets.QFrame(intro)
+        self.introHintLabel = QtWidgets.QLabel(status_card)
+        self.introHintLabel.setGeometry(QtCore.QRect(24, 52, 422, 42))
+        self.introHintLabel.setWordWrap(True)
+        self.introHintLabel.setStyleSheet(
+            "font-size: 12px; font-weight: 400; color: #64748b; background: transparent;"
+        )
+        self.introHintLabel.setText("Connect your iPhone via USB to begin.")
+
+        shimmer_track = QtWidgets.QFrame(status_card)
         shimmer_track.setObjectName("shimmerTrack")
-        shimmer_track.setGeometry(QtCore.QRect(170, 470, 311, 21))
+        shimmer_track.setGeometry(QtCore.QRect(24, 115, 422, 10))
         self.pb1 = QtWidgets.QFrame(shimmer_track)
         self.pb1.setObjectName("shimmerBar")
-        self.pb1.setGeometry(QtCore.QRect(0, 0, 31, 21))
+        self.pb1.setGeometry(QtCore.QRect(0, 0, 72, 10))
 
         self.InfoNotification.hide()
         self.LoadingNotification.hide()
@@ -762,7 +841,7 @@ class MoxMainWindow(QtWidgets.QMainWindow):
     def _connect_signals(self):
         self.sig_log.connect(self._on_log)
         self.sig_progress.connect(self._on_progress)
-        self.sig_intro_status.connect(self.introStatusLabel.setText)
+        self.sig_intro_status.connect(self._on_intro_status)
         self.sig_device.connect(self._on_device)
         self.sig_home.connect(self._on_home)
         self.sig_info.connect(self._on_info)
@@ -786,6 +865,20 @@ class MoxMainWindow(QtWidgets.QMainWindow):
     def _on_log(self, message: str):
         self.listWidget.addItem(message)
         self.listWidget.scrollToBottom()
+
+    @QtCore.pyqtSlot(str)
+    def _on_intro_status(self, text: str):
+        self.introStatusLabel.setText(text)
+        if text == "Toolchain missing":
+            self.introHintLabel.setText(
+                "Add ideviceinfo.exe to bin/ or set tools.ideviceinfo in config.json."
+            )
+        elif text == "Searching for devices...":
+            self.introHintLabel.setText("Connect your iPhone via USB to begin.")
+        elif text == "Device connected!":
+            self.introHintLabel.setText("Device detected. Checking compatibility...")
+        else:
+            self.introHintLabel.setText("Keep the device connected while we check for updates.")
 
     @QtCore.pyqtSlot(int)
     def _on_progress(self, value: int):
@@ -879,8 +972,8 @@ class MoxMainWindow(QtWidgets.QMainWindow):
 
     def _shimmer_tick(self):
         self._shimmer_x += 5 * self._shimmer_dir
-        if self._shimmer_x >= 280:
-            self._shimmer_x = 280
+        if self._shimmer_x >= 350:
+            self._shimmer_x = 350
             self._shimmer_dir = -1
         elif self._shimmer_x <= 0:
             self._shimmer_x = 0
