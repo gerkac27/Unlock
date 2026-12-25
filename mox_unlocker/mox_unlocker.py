@@ -29,7 +29,7 @@ from typing import Optional, Tuple
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
-VERSION = 1.3
+VERSION = 1.4
 
 # --------------------------------------------------------------------------
 # paths
@@ -592,6 +592,7 @@ class MoxMainWindow(QtWidgets.QMainWindow):
     sig_progress = QtCore.pyqtSignal(int)
     sig_intro_status = QtCore.pyqtSignal(str)
     sig_device = QtCore.pyqtSignal(dict)
+    sig_device_info = QtCore.pyqtSignal(str)
     sig_home = QtCore.pyqtSignal()
     sig_info = QtCore.pyqtSignal(str, str, str)
     sig_loading = QtCore.pyqtSignal(str)
@@ -843,6 +844,7 @@ class MoxMainWindow(QtWidgets.QMainWindow):
         self.sig_progress.connect(self._on_progress)
         self.sig_intro_status.connect(self._on_intro_status)
         self.sig_device.connect(self._on_device)
+        self.sig_device_info.connect(self.deviceInfo.setText)
         self.sig_home.connect(self._on_home)
         self.sig_info.connect(self._on_info)
         self.sig_loading.connect(self._on_loading)
@@ -1062,7 +1064,7 @@ class MoxMainWindow(QtWidgets.QMainWindow):
         api = cfg.get("api_url", "")
         version = info.get("ProductVersion", "-")
         if is_fill(api):
-            self.deviceInfo.setText(f"iOS Version: {version}, not checked")
+            self.sig_device_info.emit(f"iOS Version: {version}, not checked")
             self.log("[*] api_url not configured — // FILL: set api_url in config.json to run the compatibility check.")
             return
         query = (
@@ -1074,10 +1076,10 @@ class MoxMainWindow(QtWidgets.QMainWindow):
         except Exception:
             supported = False
         if supported:
-            self.deviceInfo.setText(f"iOS Version: {version}, Supported")
+            self.sig_device_info.emit(f"iOS Version: {version}, Supported")
             self.sig_info.emit("Status", "Your device is supported!", "Close")
         else:
-            self.deviceInfo.setText(f"iOS Version: {version}, Unsupported")
+            self.sig_device_info.emit(f"iOS Version: {version}, Unsupported")
             self.sig_button.emit("Unsupported.", "off")
             self.sig_info.emit("Status", "Your device is unsupported!", "Close")
 

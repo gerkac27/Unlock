@@ -53,6 +53,8 @@ jobs:
 
           Run it, drop the toolchain binaries into \`bin/\` next to the exe, and fill \`api_url\` in \`config.json\` (auto-created on first launch). If the intro says \`Toolchain missing\`, install \`ideviceinfo.exe\` in \`bin/\` or set \`tools.ideviceinfo\` in the config.
 
+          Hotfix: compatibility status updates are now marshalled to the Qt GUI thread to prevent intermittent shutdowns.
+
           The GUI and offline smoke tests are verified; a live iPhone/DFU run still requires the real toolchain and hardware.
 
           - built from \`${GITHUB_SHA}\`
